@@ -155,6 +155,41 @@ banner "12. 收尾状态"
 call GET /healthz
 call GET /api/active/authorizations
 
+banner "13. 同指纹异序/重复表：覆盖明细各按实际用表返回（索引按前缀查，不扫全表）"
+# 候选 reordered 与当前生效表 v2 的规范化内容完全相同 -> fingerprint 相同；
+# 仅调整记录顺序并加入一条重复 ROA，另换 version 标签。
+call PUT /api/candidates/reordered '{
+  "version": "2026-11-26-v2-reordered",
+  "description": "与 v2 同指纹（规范化记录相同），但顺序不同且含重复 ROA",
+  "records": [
+    {"prefix": "198.18.0.0/16", "max_length": 24, "origin_asn": 65010},
+    {"prefix": "203.0.113.0/24", "max_length": 24, "origin_asn": 65003},
+    {"prefix": "192.0.2.0/24", "max_length": 25, "origin_asn": 65001},
+    {"prefix": "198.51.100.0/24", "max_length": 28, "origin_asn": 65002},
+    {"prefix": "192.0.2.0/24", "max_length": 25, "origin_asn": 65001}
+  ]
+}'
+REORDERED_FP="$(echo "$LAST_JSON" | jq -r '.candidate.fingerprint')"
+ACTIVE_FP="$(curl -sS "$BASE_URL/api/active/authorizations" | jq -r '.fingerprint')"
+echo "    [compare] active fingerprint  = $ACTIVE_FP"
+echo "    [compare] reordered candidate = $REORDERED_FP"
+[ "$REORDERED_FP" = "$ACTIVE_FP" ] && echo "    [ok] 两表规范化内容一致，指纹相同" || echo "    [warn] 指纹不一致"
+echo "    试算 new_invalid_count = $(echo "$LAST_JSON" | jq -r '.trial.new_invalid_count')"
+
+# version 标签不同 -> 仍是一次真实切表；重核通过后索引/版号/指纹整体换上
+TRIAL_REORDERED="$(echo "$LAST_JSON" | jq -r '.trial.trial_id')"
+call POST /api/candidates/reordered/enable "{\"trial_id\":\"$TRIAL_REORDERED\"}"
+
+# 通告一条被多张 ROA 覆盖的明细路由：覆盖明细按 reordered 表的实际顺序，
+# 重复的 192.0.2.0/24 ROA 保留为两条；状态/原因码与指纹驱动的判定不变。
+call POST /api/bgp/announcements '{
+  "prefix": "192.0.2.128/25",
+  "origin_asn": 65099,
+  "collector": "collector-c"
+}'
+echo "    [inspect] covering 条数与顺序（应按 reordered 表实际用表，含重复项）："
+echo "$LAST_JSON" | jq -r '.validation.covering[] | "      - \(.prefix) asn=\(.origin_asn) max_length=\(.max_length)"'
+
 echo
 echo "======================================================================"
 echo " 演示完成。Swagger UI: $BASE_URL/docs"

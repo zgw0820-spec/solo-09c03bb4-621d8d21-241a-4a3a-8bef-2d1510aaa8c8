@@ -51,8 +51,8 @@ bash scripts/demo_requests.sh
 # 或指定地址：bash scripts/demo_requests.sh http://other-host:8000
 ```
 
-演示的完整真实输出已保存在 `demo/demo_run.log`；自动化测试日志在
-`demo/pytest_run.log`。
+演示的完整真实输出已保存在 `demo/demo_run.log`（含第 13 节“同指纹异序/重复表”
+切表前后回执对比）；自动化测试日志在 `demo/pytest_run.log`。
 
 运行测试：
 
@@ -84,6 +84,25 @@ bash scripts/demo_requests.sh
 前缀必须是规范的严格 IPv4 前缀（拒绝主机位与 IPv6）；
 `max_length` 必须满足 `prefix_length ≤ max_length ≤ 32`；
 ASN 接受整数或 `"AS65001"` 形式（0–4294967295，含 ROA AS0）。
+
+### 3.1 按前缀的覆盖索引（不扫全表）
+
+每张授权表（生效表与每个候选表）在构建时都生成一份 `PrefixIndex`：
+记录按 `(前缀长度, 网络号)` 分桶。判定一条路由时，只探测
+`0..route_length` 这些前缀长度的桶，并用“路由地址按该长度截断”定位网络桶——
+**只访问可能覆盖该前缀的记录，无关记录从不扫描**（最坏 33 次桶探测，
+与表规模无关）。通告回执、候选试算、启用重核共用同一套查法，因此三态
+（`Valid/Invalid/NotFound`）与原因码口径完全一致。
+
+覆盖明细保留**实际所用表**的原始记录顺序，重复 ROA 也逐条保留：索引按记录
+在表中的位置归并命中项。指纹仍是排序去重后的内容哈希，所以两张规范化内容
+相同（指纹相同）但顺序/重复项不同的表，会各按自己的实际用表返回不同的
+覆盖明细；只有 version 标签也相同时才视为同表的幂等 no-op。
+
+候选表的索引在**状态锁之外**构建：大表建索引期间，采集器通告仍由当时生效
+表已建好的索引即时给出回执。启用沿用原规则——重核通过才把候选的
+`索引 + 版号 + 指纹`作为一个整体原子换上；启用被拒绝时原表（含其索引）
+继续生效，不存在“判定表”和“生效表”错位的窗口。
 
 授权表“版号”有两个标识：
 
@@ -202,11 +221,19 @@ curl -sS -X POST $B/api/candidates/cutover/trial | jq -r '.trial_id'
 
 ## 6. 设计与并发
 
-- `app/rpki.py`：纯函数判定 + 指纹 + 新增 Invalid 差分，无框架依赖
-- `app/store.py`：单例内存状态，`threading.RLock` 串行化所有状态变迁
+- `app/rpki.py`：纯函数判定 + 指纹 + 新增 Invalid 差分；`PrefixIndex` 按前缀
+  长度/网络号分桶，`AuthorizationTable` 把记录、版号、指纹和索引绑成一个整体
+- 通告回执、候选试算、启用重核都走索引的 `covering_records()`：按前缀只查
+  覆盖桶，不扫全表；状态与原因码由同一套判定原语产生，口径不变
+- 覆盖明细按表内原始位置归并，保留实际用表的顺序与重复项；指纹只用于内容
+  身份与新鲜度校验，不参与明细裁剪
+- `app/store.py`：单例内存状态，`threading.RLock` 串行化所有状态变迁；
+  候选表索引在**锁外**构建，建索引不阻塞通告
 - `app/main.py`：薄 FastAPI 路由；同步路由在线程池中运行，锁保证一致性
-- 切表是锁内的引用替换：通告要么发生在切表前（进重核集合、按旧表判定），
-  要么发生在切表后（按新表判定），不存在“判定表”和“生效表”错位的窗口
+- 切表是锁内的引用替换（索引/版号/指纹随 `AuthorizationTable` 整体换入）：
+  通告要么发生在切表前（进重核集合、按旧表判定），要么发生在切表后
+  （按新表判定），不存在“判定表”和“生效表”错位的窗口；重核拒绝则不换引用，
+  原表与原索引继续服务
 - 因此部署必须保持 **单进程 / 单 worker**（Dockerfile 已固定 `--workers 1`）
 
 ## 7. 目录结构
@@ -215,11 +242,11 @@ curl -sS -X POST $B/api/candidates/cutover/trial | jq -r '.trial_id'
 app/
   main.py            # FastAPI 路由与错误处理
   models.py          # Pydantic 入参/校验（IPv4 前缀、ASN、maxLength）
-  rpki.py            # ROA 覆盖/Valid/Invalid/NotFound 与差分
+  rpki.py            # PrefixIndex/AuthorizationTable + 覆盖/三态/指纹/差分
   store.py           # 线程安全单例：生效表、在播路由、候选、trial、启用
 data/active_table.json   # 预置生效表（可挂载替换）
-scripts/demo_requests.sh # 端到端 API 演示剧本
-tests/test_service.py    # 18 个 API/规则测试
+scripts/demo_requests.sh # 端到端 API 演示剧本（含同指纹异序/重复表演示）
+tests/test_service.py    # 25 个 API/规则/索引测试
 demo/demo_run.log        # 演示真实输出
 demo/pytest_run.log      # 测试真实输出
 Dockerfile

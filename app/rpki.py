@@ -10,6 +10,18 @@ Terminology used across the service:
 * Invalid: one or more authorizations cover the prefix, but none match both
   constraints.
 * NotFound: no authorization covers the prefix.
+
+Lookup model
+------------
+
+Every authorization table owns a :class:`PrefixIndex`: its records are bucketed
+by ``(prefix_length, network_address)``. Finding the authorizations that cover
+a route only visits the buckets of prefix lengths ``0..route_length`` and
+matches the truncated network number — unrelated records are never scanned.
+The index keeps each record's position in the *as-submitted* table, so the
+covering detail is returned in that table's original order, duplicates
+included. Two tables with the same content fingerprint but different ordering
+or duplicate counts therefore still produce their own, distinct detail lists.
 """
 
 from __future__ import annotations
@@ -17,13 +29,19 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Union
 
 INVALID = "invalid"
 VALID = "valid"
 NOT_FOUND = "not_found"
 
 STATE_ORDER = (VALID, INVALID, NOT_FOUND)
+
+# /0 -> 0x00000000 ... /32 -> 0xFFFFFFFF. Precomputed because index lookups
+# truncate the route address at every candidate ROA prefix length.
+_HOST_MASKS = tuple(
+    (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF if plen else 0 for plen in range(33)
+)
 
 
 def parse_ipv4_prefix(value: str) -> ipaddress.IPv4Network:
@@ -84,7 +102,9 @@ def table_fingerprint(records: Iterable[RoaRecord]) -> str:
     """Content identity of an authorization table.
 
     Order independent and duplicate independent: the canonical record tuples
-    are sorted and de-duplicated before hashing.
+    are sorted and de-duplicated before hashing. Two tables that differ only by
+    ordering or duplicated rows share one fingerprint, while each table still
+    serves covering detail from its own actual record list.
     """
     canonical = sorted({r.canonical_tuple() for r in records})
     blob = json.dumps(
@@ -93,15 +113,95 @@ def table_fingerprint(records: Iterable[RoaRecord]) -> str:
     return "sha256:" + hashlib.sha256(blob).hexdigest()[:16]
 
 
+class PrefixIndex:
+    """Prefix-length/network buckets for covering-ROA lookups.
+
+    ``_buckets[prefix_length][network_address_int]`` holds the records of that
+    exact network in their original table positions. A lookup walks only the
+    ``route_length + 1`` length buckets (at most 33) and merges the hits back
+    in original table order. Records outside the covering length range or in
+    other network buckets are never touched.
+    """
+
+    __slots__ = ("_buckets",)
+
+    def __init__(self, records: Iterable[RoaRecord]) -> None:
+        buckets: dict[int, dict[int, list[tuple[int, RoaRecord]]]] = {}
+        for position, roa in enumerate(records):
+            length_bucket = buckets.setdefault(roa.prefix.prefixlen, {})
+            network_bucket = length_bucket.setdefault(
+                int(roa.prefix.network_address), []
+            )
+            network_bucket.append((position, roa))
+        self._buckets = buckets
+
+    def covering_records(
+        self, network: ipaddress.IPv4Network
+    ) -> list[RoaRecord]:
+        """All ROAs covering ``network``, in the indexed table's original order."""
+        route_addr = int(network.network_address)
+        hits: list[tuple[int, RoaRecord]] = []
+        # A covering ROA prefix is no longer than the route prefix; equal
+        # length is covered (a network covers itself).
+        for prefix_len in range(network.prefixlen + 1):
+            length_bucket = self._buckets.get(prefix_len)
+            if length_bucket is None:
+                continue
+            # The route address truncated at prefix_len equals the covering
+            # network's network address exactly when containment holds.
+            network_bucket = length_bucket.get(route_addr & _HOST_MASKS[prefix_len])
+            if network_bucket is not None:
+                hits.extend(network_bucket)
+        hits.sort(key=lambda item: item[0])
+        return [roa for _position, roa in hits]
+
+
+class AuthorizationTable:
+    """An authorization table: ordered records, identity labels and its index.
+
+    ``records`` keeps the as-submitted sequence (order and duplicates). The
+    fingerprint is the de-duplicated content identity; the prefix index is
+    built once at construction so that announcements, trials and enable-time
+    rechecks all share the same prefix-targeted lookup path.
+    """
+
+    __slots__ = ("records", "version", "description", "fingerprint", "index")
+
+    def __init__(
+        self,
+        records: Iterable[RoaRecord],
+        version: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> None:
+        self.records: list[RoaRecord] = list(records)
+        self.version = version
+        self.description = description
+        self.fingerprint = table_fingerprint(self.records)
+        self.index = PrefixIndex(self.records)
+
+    def covering(
+        self, network: ipaddress.IPv4Network, origin_asn: int
+    ) -> list[dict]:
+        """Per-ROA detail for every record covering ``network`` (table order)."""
+        return [
+            _cover_detail(roa, network, origin_asn)
+            for roa in self.index.covering_records(network)
+        ]
+
+
+def _as_table(
+    table_or_records: Union[AuthorizationTable, Iterable[RoaRecord]]
+) -> AuthorizationTable:
+    """Accept an AuthorizationTable; coerce a raw record iterable (compat)."""
+    if isinstance(table_or_records, AuthorizationTable):
+        return table_or_records
+    return AuthorizationTable(list(table_or_records))
+
+
 def _cover_detail(
     roa: RoaRecord, network: ipaddress.IPv4Network, origin_asn: int
-) -> Optional[dict]:
-    """Return per-ROA match detail when ``roa`` covers ``network``."""
-    if network.prefixlen < roa.prefix.prefixlen:
-        return None
-    # subnet_of also accepts equal networks.
-    if not network.subnet_of(roa.prefix):
-        return None
+) -> dict:
+    """Per-ROA match detail. Callers only pass covering ROAs (via the index)."""
     return {
         "prefix": str(roa.prefix),
         "max_length": roa.max_length,
@@ -114,13 +214,14 @@ def _cover_detail(
 def evaluate_network(
     network: ipaddress.IPv4Network,
     origin_asn: int,
-    records: Iterable[RoaRecord],
+    table: Union[AuthorizationTable, Iterable[RoaRecord]],
 ) -> dict:
     """Evaluate one already-parsed route against an authorization table."""
+    auth_table = _as_table(table)
+    # Prefix-targeted lookup: only covering authorizations are visited.
     covering = [
-        detail
-        for roa in records
-        if (detail := _cover_detail(roa, network, origin_asn)) is not None
+        _cover_detail(roa, network, origin_asn)
+        for roa in auth_table.index.covering_records(network)
     ]
 
     if not covering:
@@ -141,41 +242,49 @@ def evaluate_network(
     return {"state": INVALID, "reason": reason, "covering": covering}
 
 
-def evaluate_route(prefix: str, origin_asn: int, records: Iterable[RoaRecord]) -> dict:
-    return evaluate_network(parse_ipv4_prefix(prefix), int(origin_asn), records)
+def evaluate_route(
+    prefix: str,
+    origin_asn: int,
+    table: Union[AuthorizationTable, Iterable[RoaRecord]],
+) -> dict:
+    return evaluate_network(parse_ipv4_prefix(prefix), int(origin_asn), table)
 
 
 def count_states(
     routes: Iterable["RouteLike"],  # noqa: F821 - duck typed (prefix, origin_asn)
-    records: Iterable[RoaRecord],
+    table: Union[AuthorizationTable, Iterable[RoaRecord]],
 ) -> dict:
+    auth_table = _as_table(table)
     counts = {VALID: 0, INVALID: 0, NOT_FOUND: 0}
     for route in routes:
-        verdict = evaluate_route(route.prefix, route.origin_asn, records)
+        verdict = evaluate_route(route.prefix, route.origin_asn, auth_table)
         counts[verdict["state"]] += 1
     return counts
 
 
 def diff_new_invalid(
     routes: Iterable["RouteLike"],  # noqa: F821
-    active_records: Iterable[RoaRecord],
-    candidate_records: Iterable[RoaRecord],
+    active_table: Union[AuthorizationTable, Iterable[RoaRecord]],
+    candidate_table: Union[AuthorizationTable, Iterable[RoaRecord]],
 ) -> list[dict]:
     """Routes allowed by the active table but INVALID under the candidate.
 
     "Allowed" means either Valid or NotFound under the active table; only
     routes that become Invalid are blocking for a cut-over. Routes already
     Invalid under the active table are not "new" and therefore not blockers.
-    Only currently present (still announced) routes are passed in, so this
-    same function serves both submission-time trial and enable-time recheck.
+    Both verdicts use the tables' prefix indexes, and the blocker's covering
+    detail is taken from the candidate table actually used for the verdict,
+    preserving its original record order and duplicates. Only currently
+    present (still announced) routes are passed in, so this same function
+    serves both submission-time trial and enable-time recheck.
     """
+    active = _as_table(active_table)
+    candidate = _as_table(candidate_table)
     blockers: list[dict] = []
     for route in routes:
         network = parse_ipv4_prefix(route.prefix)
-        active_verdict = evaluate_network(network, route.origin_asn, active_records)
-        candidate_verdict = evaluate_network(
-            network, route.origin_asn, candidate_records
-        )
+        active_verdict = evaluate_network(network, route.origin_asn, active)
+        candidate_verdict = evaluate_network(network, route.origin_asn, candidate)
         if candidate_verdict["state"] != INVALID:
             continue
         if active_verdict["state"] == INVALID:

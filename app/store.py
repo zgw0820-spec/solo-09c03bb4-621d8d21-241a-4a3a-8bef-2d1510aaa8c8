@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from .rpki import (
+    AuthorizationTable,
     RoaRecord,
     count_states,
     diff_new_invalid,
@@ -74,15 +75,30 @@ class RouteState:
 @dataclass
 class Candidate:
     id: str
-    version: str
-    description: Optional[str]
-    records: list[RoaRecord]
-    fingerprint: str
+    table: AuthorizationTable
     created_at: str
     updated_at: str
     trials: dict[str, dict] = field(default_factory=dict)
     latest_trial_id: Optional[str] = None
     enabled_at: Optional[str] = None
+
+    # The table object owns version/records/fingerprint; these properties keep
+    # the rest of the code readable while all lookups go through table.index.
+    @property
+    def version(self) -> str:
+        return self.table.version
+
+    @property
+    def description(self) -> Optional[str]:
+        return self.table.description
+
+    @property
+    def records(self) -> list[RoaRecord]:
+        return self.table.records
+
+    @property
+    def fingerprint(self) -> str:
+        return self.table.fingerprint
 
     def summary(self) -> dict:
         return {
@@ -105,6 +121,16 @@ class Store:
         self.routes: dict[tuple[str, int], RouteState] = {}
         self.candidates: dict[str, Candidate] = {}
 
+    def _build_table(
+        self, records: list[RoaRecord], version: str, description: Optional[str]
+    ) -> AuthorizationTable:
+        """Construct an AuthorizationTable (and its prefix index).
+
+        Kept as a method so tests can make candidate index building block and
+        prove that announcements still answer from the active table meanwhile.
+        """
+        return AuthorizationTable(records, version=version, description=description)
+
     def _load_seed_into_state(self, seed_table: dict) -> None:
         records = [
             RoaRecord(
@@ -116,11 +142,29 @@ class Store:
         ]
         self.seed_version = seed_table.get("version", "seed-unknown")
         self.seed_description = seed_table.get("description")
-        self.active_version: str = str(seed_table.get("version", "active-1"))
-        self.active_description: Optional[str] = seed_table.get("description")
-        self.active_records: list[RoaRecord] = records
-        self.active_fingerprint: str = table_fingerprint(records)
+        version = str(seed_table.get("version", "active-1"))
+        # The effective table and its prefix index are swapped together;
+        # announcements always resolve coverings through this object.
+        self.active: AuthorizationTable = self._build_table(
+            records, version, seed_table.get("description")
+        )
         self.activated_at: str = utc_now_iso()
+
+    @property
+    def active_records(self) -> list[RoaRecord]:
+        return self.active.records
+
+    @property
+    def active_version(self) -> str:
+        return self.active.version
+
+    @property
+    def active_description(self) -> Optional[str]:
+        return self.active.description
+
+    @property
+    def active_fingerprint(self) -> str:
+        return self.active.fingerprint
 
     def reset(self, seed_table: dict) -> None:
         """Restore the freshly seeded state (used by tests)."""
@@ -134,12 +178,12 @@ class Store:
     def active_table_view(self) -> dict:
         with self.lock:
             return {
-                "version": self.active_version,
-                "description": self.active_description,
-                "fingerprint": self.active_fingerprint,
-                "record_count": len(self.active_records),
+                "version": self.active.version,
+                "description": self.active.description,
+                "fingerprint": self.active.fingerprint,
+                "record_count": len(self.active.records),
                 "activated_at": self.activated_at,
-                "records": [r.as_dict() for r in self.active_records],
+                "records": [r.as_dict() for r in self.active.records],
             }
 
     def health(self) -> dict:
@@ -147,7 +191,7 @@ class Store:
             invalid = sum(
                 1
                 for route in self.routes.values()
-                if evaluate_route(route.prefix, route.origin_asn, self.active_records)[
+                if evaluate_route(route.prefix, route.origin_asn, self.active)[
                     "state"
                 ]
                 == "invalid"
@@ -155,8 +199,8 @@ class Store:
             return {
                 "status": "ok",
                 "time": utc_now_iso(),
-                "active_version": self.active_version,
-                "active_fingerprint": self.active_fingerprint,
+                "active_version": self.active.version,
+                "active_fingerprint": self.active.fingerprint,
                 "announced_routes": len(self.routes),
                 "invalid_routes_under_active_table": invalid,
                 "candidates": len(self.candidates),
@@ -167,7 +211,7 @@ class Store:
             items = []
             for route in sorted(self.routes.values(), key=lambda r: r.key):
                 verdict = evaluate_route(
-                    route.prefix, route.origin_asn, self.active_records
+                    route.prefix, route.origin_asn, self.active
                 )
                 if state_filter and verdict["state"] != state_filter:
                     continue
@@ -206,12 +250,14 @@ class Store:
                     route.last_peer = peer
 
             # Judged by the table effective at receipt time, inside the lock.
-            verdict = evaluate_route(prefix, origin_asn, self.active_records)
+            # Its prefix index locates covering authorizations by prefix only.
+            active_table = self.active
+            verdict = evaluate_route(prefix, origin_asn, active_table)
             return {
                 "accepted": True,
                 "received_at": now,
-                "active_version": self.active_version,
-                "active_fingerprint": self.active_fingerprint,
+                "active_version": active_table.version,
+                "active_fingerprint": active_table.fingerprint,
                 "route": route.as_dict(),
                 "validation": verdict,
             }
@@ -234,7 +280,7 @@ class Store:
                 if route is None:
                     continue
                 last_verdict = evaluate_route(
-                    route.prefix, route.origin_asn, self.active_records
+                    route.prefix, route.origin_asn, self.active
                 )
                 item = route.as_dict()
                 item["last_validation_under_active_table"] = last_verdict
@@ -248,7 +294,7 @@ class Store:
                 "origin_asn": origin_asn,
                 "removed_count": len(removed),
                 "removed": removed,
-                "active_version": self.active_version,
+                "active_version": self.active.version,
                 "processed_at": utc_now_iso(),
             }
 
@@ -275,24 +321,25 @@ class Store:
         description: Optional[str],
         record_models: list,
     ) -> tuple[Candidate, dict, bool]:
+        cid = candidate_id or f"cand-{uuid.uuid4().hex[:12]}"
+        records = self._records_from_dicts(record_models)
+        fingerprint = table_fingerprint(records)
+        resolved_version = version or f"candidate-{fingerprint.split(':', 1)[1]}"
+        # Build the prefix index BEFORE taking the lock: indexing a large
+        # candidate table never delays collector announcements, which keep
+        # being judged by the currently effective table's existing index.
+        table = self._build_table(records, resolved_version, description)
         with self.lock:
-            cid = candidate_id or f"cand-{uuid.uuid4().hex[:12]}"
             if cid in self.candidates:
                 raise StoreConflict(
                     "CANDIDATE_EXISTS",
                     f"candidate {cid!r} already exists; use PUT to replace it",
                     {"candidate_id": cid},
                 )
-            records = self._records_from_dicts(record_models)
-            fingerprint = table_fingerprint(records)
-            resolved_version = version or f"candidate-{fingerprint.split(':', 1)[1]}"
             now = utc_now_iso()
             candidate = Candidate(
                 id=cid,
-                version=resolved_version,
-                description=description,
-                records=records,
-                fingerprint=fingerprint,
+                table=table,
                 created_at=now,
                 updated_at=now,
             )
@@ -309,19 +356,18 @@ class Store:
         description: Optional[str],
         record_models: list,
     ) -> tuple[Candidate, dict]:
+        records = self._records_from_dicts(record_models)
+        fingerprint = table_fingerprint(records)
+        resolved_version = version or f"candidate-{fingerprint.split(':', 1)[1]}"
+        # Index construction stays outside the state lock (see create_candidate).
+        table = self._build_table(records, resolved_version, description)
         with self.lock:
-            records = self._records_from_dicts(record_models)
-            fingerprint = table_fingerprint(records)
-            resolved_version = version or f"candidate-{fingerprint.split(':', 1)[1]}"
             existing = self.candidates.get(candidate_id)
             now = utc_now_iso()
             if existing is None:
                 candidate = Candidate(
                     id=candidate_id,
-                    version=resolved_version,
-                    description=description,
-                    records=records,
-                    fingerprint=fingerprint,
+                    table=table,
                     created_at=now,
                     updated_at=now,
                 )
@@ -329,12 +375,9 @@ class Store:
             else:
                 # Whole-table replacement: prior trial tokens describe the old
                 # authorization version/content and become stale.
-                existing.version = resolved_version
-                existing.description = description
-                existing.records = records
-                existing.fingerprint = fingerprint
-                existing.updated_at = now
                 candidate = existing
+                candidate.table = table
+                candidate.updated_at = now
             trial = self._build_trial(candidate)
             candidate.latest_trial_id = trial["trial_id"]
             candidate.trials[trial["trial_id"]] = trial
@@ -342,7 +385,10 @@ class Store:
 
     def list_candidates(self) -> list[dict]:
         with self.lock:
-            return [c.summary() for c in sorted(self.candidates.values(), key=lambda c: c.created_at)]
+            ordered = sorted(
+                self.candidates.values(), key=lambda c: c.created_at
+            )
+            return [c.summary() for c in ordered]
 
     def get_candidate(self, candidate_id: str) -> Optional[Candidate]:
         with self.lock:
@@ -378,19 +424,19 @@ class Store:
     def _build_trial(self, candidate: Candidate) -> dict:
         """Compute the trial against the routes currently in the table."""
         routes = list(self.routes.values())
-        blockers = diff_new_invalid(
-            routes, self.active_records, candidate.records
-        )
-        active_counts = count_states(routes, self.active_records)
-        candidate_counts = count_states(routes, candidate.records)
+        # Both verdicts use the same prefix-targeted index lookups as
+        # announcement receipts and the enable-time recheck.
+        blockers = diff_new_invalid(routes, self.active, candidate.table)
+        active_counts = count_states(routes, self.active)
+        candidate_counts = count_states(routes, candidate.table)
         return {
             "trial_id": f"trial-{uuid.uuid4().hex[:12]}",
             "candidate_id": candidate.id,
             "created_at": utc_now_iso(),
             "authorization_version": candidate.version,
             "authorization_fingerprint": candidate.fingerprint,
-            "active_version_at_trial": self.active_version,
-            "active_fingerprint_at_trial": self.active_fingerprint,
+            "active_version_at_trial": self.active.version,
+            "active_fingerprint_at_trial": self.active.fingerprint,
             "routes_evaluated": len(routes),
             "new_invalid_count": len(blockers),
             "new_invalid": blockers,
@@ -514,10 +560,10 @@ class Store:
 
             # "未变也要按启用时仍在播的路由重核": always recompute from the
             # live route set rather than trusting the submission-time result.
+            # Same prefix-targeted index lookups as receipts/trials; states and
+            # reason codes are produced by the shared rpki primitives.
             live_routes = list(self.routes.values())
-            blockers = diff_new_invalid(
-                live_routes, self.active_records, candidate.records
-            )
+            blockers = diff_new_invalid(live_routes, self.active, candidate.table)
             recheck = {
                 "checked_at": utc_now_iso(),
                 "routes_checked": len(live_routes),
@@ -531,19 +577,18 @@ class Store:
                     {
                         "candidate_id": candidate.id,
                         "trial_id": trial["trial_id"],
-                        "active_version": self.active_version,
-                        "active_fingerprint": self.active_fingerprint,
+                        "active_version": self.active.version,
+                        "active_fingerprint": self.active.fingerprint,
                         "recheck": recheck,
                         "blockers": blockers,
                     },
                 )
 
-            # Atomic cut-over.
-            previous_version = self.active_version
-            self.active_records = candidate.records
-            self.active_fingerprint = candidate.fingerprint
-            self.active_version = candidate.version
-            self.active_description = candidate.description
+            # Atomic cut-over: index, version and fingerprint move together as
+            # one table object. A rejected enable never reaches this point, so
+            # announcements keep resolving against the previous active table.
+            previous_version = self.active.version
+            self.active = candidate.table
             self.activated_at = utc_now_iso()
             candidate.enabled_at = self.activated_at
             return {
@@ -552,8 +597,8 @@ class Store:
                 "candidate_id": candidate.id,
                 "trial_id": trial["trial_id"],
                 "previous_active_version": previous_version,
-                "active_version": self.active_version,
-                "active_fingerprint": self.active_fingerprint,
+                "active_version": self.active.version,
+                "active_fingerprint": self.active.fingerprint,
                 "activated_at": self.activated_at,
                 "recheck": recheck,
             }
